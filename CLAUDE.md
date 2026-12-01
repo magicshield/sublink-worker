@@ -39,11 +39,11 @@ Sublink Worker 是多平台代理订阅转换器：将各类协议（ShadowSocks
 
 统一接口：`get(key)`、`put(key, value, options)`、`delete(key)`。实现：`CloudflareKVAdapter`、`RedisKVAdapter`（ioredis）、`UpstashKVAdapter`（REST）、`MemoryKVAdapter`。
 
-- 服务层：`ShortLinkService`（短链）、`ConfigStorageService`（base config 存储，默认 30 天 TTL）
+- 服务层：`ShortLinkService`（短链）、`ConfigStorageService`（base config 存储，默认 30 天 TTL）、`SubscriptionCacheService`（上游订阅响应缓存，默认 1 天 TTL）
 - Node/Vercel 优先级：Redis > Upstash/Vercel KV > 内存兜底；`DISABLE_MEMORY_KV=true` 关闭兜底
 - Cloudflare 用 `wrangler.toml` 的 `SUBLINK_KV` 与 `ASSETS` binding；`SUBLINK_KV` 故意不写 `id`：wrangler 部署时沿用 Worker 上已有的同名绑定，没有则自动创建 `sublink-worker-sublink-kv`
 
-环境变量：`REDIS_URL` / `REDIS_HOST`+`REDIS_PORT` / `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_TLS` / `REDIS_KEY_PREFIX`、`KV_REST_API_URL`+`KV_REST_API_TOKEN`、`CONFIG_TTL_SECONDS`、`SHORT_LINK_TTL_SECONDS`、`STATIC_DIR`、`PORT`。
+环境变量：`REDIS_URL` / `REDIS_HOST`+`REDIS_PORT` / `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_TLS` / `REDIS_KEY_PREFIX`、`KV_REST_API_URL`+`KV_REST_API_TOKEN`、`CONFIG_TTL_SECONDS`、`SHORT_LINK_TTL_SECONDS`、`SUBSCRIPTION_CACHE_ENABLED`、`SUBSCRIPTION_CACHE_TTL_SECONDS`、`SUBSCRIPTION_CACHE_ALLOW_OVERRIDE`、`STATIC_DIR`、`PORT`。
 
 ## 协议解析与配置构建
 

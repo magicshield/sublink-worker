@@ -14,6 +14,9 @@ import { encodeBase64, tryDecodeSubscriptionLines } from '../utils.js';
 import { APP_NAME, APP_SUBTITLE } from '../constants.js';
 import { ShortLinkService } from '../services/shortLinkService.js';
 import { ConfigStorageService } from '../services/configStorageService.js';
+import { SubscriptionCacheService, resolveSubscriptionCacheOptions } from '../services/subscriptionCacheService.js';
+import { decodeProviderToken, getProviderContentType } from '../services/providerProxyToken.js';
+import { fetchSubscriptionWithFormat } from '../parsers/subscription/httpSubscriptionFetcher.js';
 import { ServiceError, MissingDependencyError } from '../services/errors.js';
 import { normalizeRuntime } from '../runtime/runtimeConfig.js';
 import { PREDEFINED_RULE_SETS, SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateSubconverterConfig } from '../config/index.js';
@@ -24,8 +27,32 @@ export function createApp(bindings = {}) {
     const runtime = normalizeRuntime(bindings);
     const services = {
         shortLinks: runtime.kv ? new ShortLinkService(runtime.kv, { shortLinkTtlSeconds: runtime.config.shortLinkTtlSeconds }) : null,
-        configStorage: runtime.kv ? new ConfigStorageService(runtime.kv, { configTtlSeconds: runtime.config.configTtlSeconds }) : null
+        configStorage: runtime.kv ? new ConfigStorageService(runtime.kv, { configTtlSeconds: runtime.config.configTtlSeconds }) : null,
+        subscriptionCache: runtime.kv ? new SubscriptionCacheService(runtime.kv) : null
     };
+
+    // The cache instance is per request so URL-level overrides never leak
+    // between concurrent requests.
+    const createRequestCache = (c, overrides = {}) => {
+        if (!services.subscriptionCache) {
+            return null;
+        }
+        const options = resolveSubscriptionCacheOptions({
+            cache: c.req.query('cache'),
+            cacheTtl: overrides.cacheTtl ?? c.req.query('cache_ttl')
+        }, runtime.config.subscriptionCache);
+        return services.subscriptionCache.withOptions(options);
+    };
+
+    // Provider subscriptions normally point at the upstream URL, so the client
+    // polls the provider directly and our cache never sees those requests.
+    // When caching is on we hand out our own /provider/<token> URL instead.
+    const createBuilderOptions = (c, subscriptionCache) => ({
+        subscriptionCache,
+        providerProxy: subscriptionCache?.enabled
+            ? { origin: new URL(c.req.url).origin, ttlSeconds: subscriptionCache.ttlSeconds }
+            : null
+    });
 
     const app = new Hono();
 
@@ -85,6 +112,7 @@ export function createApp(bindings = {}) {
             const externalUiDownloadUrl = c.req.query('external_ui_download_url');
             const configId = c.req.query('configId');
             const lang = c.get('lang');
+            const subscriptionCache = createRequestCache(c);
 
             const requestedSingboxVersion = c.req.query('singbox_version') || c.req.query('sb_version') || c.req.query('sb_ver');
             const requestUserAgent = getRequestHeader(c.req, 'User-Agent');
@@ -111,14 +139,15 @@ export function createApp(bindings = {}) {
                 externalController,
                 externalUiDownloadUrl,
                 singboxConfigVersion,
-                includeAutoSelect
+                includeAutoSelect,
+                createBuilderOptions(c, subscriptionCache)
             );
             await builder.build();
             const userinfo = builder.getSubscriptionUserinfo();
             if (userinfo) {
                 c.header('subscription-userinfo', userinfo);
             }
-            return c.json(builder.config);
+            return c.json(builder.config, 200, buildCacheHeaders(subscriptionCache));
         } catch (error) {
             return handleError(c, error, runtime.logger);
         }
@@ -141,6 +170,7 @@ export function createApp(bindings = {}) {
             const externalUiDownloadUrl = c.req.query('external_ui_download_url');
             const configId = c.req.query('configId');
             const lang = c.get('lang');
+            const subscriptionCache = createRequestCache(c);
 
             let baseConfig;
             if (configId?.startsWith('clash_')) {
@@ -159,11 +189,12 @@ export function createApp(bindings = {}) {
                 enableClashUI,
                 externalController,
                 externalUiDownloadUrl,
-                includeAutoSelect
+                includeAutoSelect,
+                createBuilderOptions(c, subscriptionCache)
             );
             await builder.build();
             const userinfo = builder.getSubscriptionUserinfo();
-            const headers = { 'Content-Type': 'text/yaml; charset=utf-8' };
+            const headers = { 'Content-Type': 'text/yaml; charset=utf-8', ...buildCacheHeaders(subscriptionCache) };
             if (userinfo) {
                 headers['subscription-userinfo'] = userinfo;
             }
@@ -187,6 +218,7 @@ export function createApp(bindings = {}) {
             const includeAutoSelect = c.req.query('include_auto_select') !== 'false';
             const configId = c.req.query('configId');
             const lang = c.get('lang');
+            const subscriptionCache = createRequestCache(c);
 
             let baseConfig;
             if (configId?.startsWith('surge_')) {
@@ -202,7 +234,8 @@ export function createApp(bindings = {}) {
                 lang,
                 ua,
                 groupByCountry,
-                includeAutoSelect
+                includeAutoSelect,
+                createBuilderOptions(c, subscriptionCache)
             );
             builder.setSubscriptionUrl(c.req.url);
             await builder.build();
@@ -211,7 +244,38 @@ export function createApp(bindings = {}) {
             if (userinfo) {
                 c.header('subscription-userinfo', userinfo);
             }
-            return c.text(builder.formatConfig());
+            return c.text(builder.formatConfig(), 200, buildCacheHeaders(subscriptionCache));
+        } catch (error) {
+            return handleError(c, error, runtime.logger);
+        }
+    });
+
+    /**
+     * Serve a provider subscription fetched through the cache.
+     * Clash refreshes `proxy-providers` on its own schedule; pointing those at
+     * this route keeps upstream requests inside our cache instead of the client.
+     */
+    app.get('/provider/:token', async (c) => {
+        try {
+            const payload = decodeProviderToken(c.req.param('token'));
+            if (!payload) {
+                return c.text('Invalid provider token', 400);
+            }
+
+            const subscriptionCache = createRequestCache(c, { cacheTtl: payload.ttlSeconds });
+            const result = await fetchSubscriptionWithFormat(payload.url, payload.userAgent, subscriptionCache);
+            if (!result || typeof result.content !== 'string') {
+                return c.text('Failed to load provider subscription', 502);
+            }
+
+            const headers = {
+                'Content-Type': getProviderContentType(payload.format),
+                ...buildCacheHeaders(subscriptionCache)
+            };
+            if (result.subscriptionUserinfo) {
+                headers['subscription-userinfo'] = result.subscriptionUserinfo;
+            }
+            return c.text(result.content, 200, headers);
         } catch (error) {
             return handleError(c, error, runtime.logger);
         }
@@ -270,7 +334,7 @@ export function createApp(bindings = {}) {
         const finalProxyList = [];
         let subscriptionUserinfo;
         const userAgent = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
-        const headers = { 'User-Agent': userAgent };
+        const subscriptionCache = createRequestCache(c);
 
         for (const proxy of proxylist) {
             const trimmedProxy = proxy.trim();
@@ -278,13 +342,11 @@ export function createApp(bindings = {}) {
 
             if (trimmedProxy.startsWith('http://') || trimmedProxy.startsWith('https://')) {
                 try {
-                    const response = await fetch(trimmedProxy, { method: 'GET', headers });
-                    const fetchedUserinfo = response.headers.get('subscription-userinfo');
-                    if (fetchedUserinfo && subscriptionUserinfo === undefined) {
-                        subscriptionUserinfo = fetchedUserinfo;
+                    const fetched = await fetchSubscriptionWithFormat(trimmedProxy, userAgent, subscriptionCache);
+                    if (fetched.subscriptionUserinfo && subscriptionUserinfo === undefined) {
+                        subscriptionUserinfo = fetched.subscriptionUserinfo;
                     }
-                    const text = await response.text();
-                    let processed = tryDecodeSubscriptionLines(text, { decodeUriComponent: true });
+                    let processed = tryDecodeSubscriptionLines(fetched.content, { decodeUriComponent: true });
                     if (!Array.isArray(processed)) processed = [processed];
                     finalProxyList.push(...processed.filter(item => typeof item === 'string' && item.trim() !== ''));
                 } catch (e) {
@@ -302,7 +364,7 @@ export function createApp(bindings = {}) {
             return c.text('Missing config parameter', 400);
         }
 
-        const responseHeaders = {};
+        const responseHeaders = buildCacheHeaders(subscriptionCache);
         if (subscriptionUserinfo) {
             responseHeaders['subscription-userinfo'] = subscriptionUserinfo;
         }
@@ -448,6 +510,22 @@ function parseJsonArray(raw) {
 
 function parseBooleanFlag(value) {
     return value === 'true' || value === true;
+}
+
+function buildCacheHeaders(cache) {
+    if (!cache) {
+        return {};
+    }
+    const headers = {};
+    const status = cache.getCacheStatus();
+    if (status) {
+        headers['X-Cache'] = status;
+    }
+    const ageSeconds = cache.getCacheAgeSeconds();
+    if (ageSeconds > 0) {
+        headers['X-Cache-Age'] = String(ageSeconds);
+    }
+    return headers;
 }
 
 function parseSemverLike(value) {

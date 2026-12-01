@@ -184,6 +184,27 @@ export const Form = (props) => {
                 </div>
               </label>
 
+              <div class="p-3 rounded-lg bg-gray-50 dark:bg-gray-700/30">
+                <label class="flex items-center justify-between cursor-pointer">
+                  <span class="font-medium text-gray-700 dark:text-gray-300">{t('enableSubscriptionCache')}</span>
+                  <div class="relative inline-flex items-center cursor-pointer">
+                    <input type="checkbox" x-model="enableSubscriptionCache" class="sr-only peer" />
+                    <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary-300 dark:peer-focus:ring-primary-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary-600"></div>
+                  </div>
+                </label>
+                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{t('enableSubscriptionCacheTip')}</p>
+                <div x-show="enableSubscriptionCache" class="mt-3 flex items-center gap-2">
+                  <label class="text-sm font-medium text-gray-700 dark:text-gray-300">{t('cacheTtlHours')}</label>
+                  <input
+                    type="number"
+                    min="0.02"
+                    step="1"
+                    x-model="cacheTtlHours"
+                    class="w-24 px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+                  />
+                </div>
+              </div>
+
               <label class="flex items-center justify-between p-3 rounded-lg bg-gray-50 dark:bg-gray-700/30 hover:bg-gray-100 dark:hover:bg-gray-700/50 transition-colors cursor-pointer">
                 <span class="font-medium text-gray-700 dark:text-gray-300">{t('enableClashUI')}</span>
                 <div class="relative inline-flex items-center cursor-pointer">

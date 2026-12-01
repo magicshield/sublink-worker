@@ -1,10 +1,11 @@
 import { ProxyParser } from '../parsers/index.js';
 import { createStableProviderName, deepCopy, tryDecodeSubscriptionLines, decodeBase64 } from '../utils.js';
 import { createTranslator } from '../i18n/index.js';
+import { encodeProviderToken } from '../services/providerProxyToken.js';
 import { generateRules, getOutbounds, PREDEFINED_RULE_SETS } from '../config/index.js';
 
 export class BaseConfigBuilder {
-    constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = true) {
+    constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = true, options = {}) {
         this.inputString = inputString;
         this.config = deepCopy(baseConfig);
         this.customRules = [];
@@ -14,10 +15,16 @@ export class BaseConfigBuilder {
         this.appliedOverrideKeys = new Set();
         this.groupByCountry = groupByCountry;
         this.includeAutoSelect = includeAutoSelect;
-        this.providerUrls = [];  // URLs to use as providers (auto-sync)
+        this.providerUrls = [];  // upstream URLs, also the source of provider names
+        this.providerFetchUrls = new Map();  // upstream URL -> URL the client actually fetches
         this.providerNodeNames = [];  // node names from provider subscriptions, for country enumeration only
         this.autoProviderDescriptors = undefined;
         this.subscriptionUserinfo = undefined;
+        this.subscriptionCache = options?.subscriptionCache ?? null;
+        // Set when the deployment wants provider subscriptions proxied through
+        // this worker ({ origin, ttlSeconds }) instead of fetched by the client.
+        this.providerProxy = options?.providerProxy ?? null;
+        this.fetchErrors = [];
     }
 
     async build() {
@@ -92,7 +99,7 @@ export class BaseConfigBuilder {
                     const { fetchSubscriptionWithFormat } = await import('../parsers/subscription/httpSubscriptionFetcher.js');
 
                     try {
-                        const fetchResult = await fetchSubscriptionWithFormat(trimmedUrl, this.userAgent);
+                        const fetchResult = await fetchSubscriptionWithFormat(trimmedUrl, this.userAgent, this.subscriptionCache);
                         if (fetchResult) {
                             const { content, format, url: originalUrl, subscriptionUserinfo } = fetchResult;
 
@@ -103,6 +110,12 @@ export class BaseConfigBuilder {
                             // If format is compatible with target client, use as provider
                             if (this.isCompatibleProviderFormat(format)) {
                                 this.providerUrls.push(originalUrl);
+                                // Route the client through our own fetcher so provider
+                                // polling also lands in the cache instead of the upstream.
+                                const proxiedUrl = this.buildProxiedProviderUrl(originalUrl, format);
+                                if (proxiedUrl) {
+                                    this.providerFetchUrls.set(originalUrl.trim(), proxiedUrl);
+                                }
                                 // Content is already fetched; keep node names so country
                                 // groups can be built over provider members later.
                                 await this.collectProviderNodeNames(content);
@@ -130,7 +143,7 @@ export class BaseConfigBuilder {
                                     if (item && typeof item === 'object' && item.tag) {
                                         parsedItems.push(item);
                                     } else if (typeof item === 'string') {
-                                        const subResult = await ProxyParser.parse(item, this.userAgent);
+                                        const subResult = await ProxyParser.parse(item, this.userAgent, this.subscriptionCache);
                                         if (subResult) {
                                             parsedItems.push(subResult);
                                         }
@@ -139,13 +152,16 @@ export class BaseConfigBuilder {
                             }
                         }
                     } catch (error) {
+                        // Keep failures so a request that produced nothing can report
+                        // the upstream error instead of returning an empty config.
+                        this.fetchErrors.push(error);
                         console.error('Error processing HTTP subscription:', error);
                     }
                     continue;
                 }
 
                 // Non-HTTP URLs (protocol URIs like ss://, vmess://, etc.)
-                const result = await ProxyParser.parse(processedUrl, this.userAgent);
+                const result = await ProxyParser.parse(processedUrl, this.userAgent, this.subscriptionCache);
                 // Handle yamlConfig, singboxConfig, and surgeConfig types (they have the same structure)
                 if (result && typeof result === 'object' && (result.type === 'yamlConfig' || result.type === 'singboxConfig' || result.type === 'surgeConfig')) {
                     if (result.config) {
@@ -177,6 +193,13 @@ export class BaseConfigBuilder {
             }
         }
 
+        // A subscription that produced nothing because the upstream refused us
+        // should surface that error, not a silently empty config. Provider URLs
+        // count as success: their nodes are fetched by the client, not here.
+        if (parsedItems.length === 0 && this.providerUrls.length === 0 && this.fetchErrors.length > 0) {
+            throw this.fetchErrors[0];
+        }
+
         return parsedItems;
     }
 
@@ -188,6 +211,27 @@ export class BaseConfigBuilder {
      */
     isCompatibleProviderFormat(format) {
         return false;  // Default: no provider support
+    }
+
+    /**
+     * Build the URL the client should fetch for a provider subscription.
+     * Returns null to keep the upstream URL when proxying is off or impossible.
+     */
+    buildProxiedProviderUrl(upstreamUrl, format) {
+        if (!this.providerProxy?.origin) {
+            return null;
+        }
+        const token = encodeProviderToken({
+            url: upstreamUrl,
+            userAgent: this.userAgent,
+            ttlSeconds: this.providerProxy.ttlSeconds,
+            format
+        });
+        if (!token) {
+            console.warn('Provider proxying skipped: upstream URL cannot be tokenized');
+            return null;
+        }
+        return `${this.providerProxy.origin.replace(/\/+$/, '')}/provider/${token}`;
     }
 
     /**
@@ -239,7 +283,11 @@ export class BaseConfigBuilder {
 
             usedNames.add(name);
             providerNamesByUrl.set(normalizedUrl, name);
-            descriptors.push({ name, url: normalizedUrl });
+            descriptors.push({
+                name,
+                url: this.providerFetchUrls.get(normalizedUrl) || normalizedUrl,
+                sourceUrl: normalizedUrl
+            });
         }
 
         this.autoProviderDescriptors = descriptors;
@@ -322,6 +370,10 @@ export class BaseConfigBuilder {
 
     getSubscriptionUserinfo() {
         return this.subscriptionUserinfo;
+    }
+
+    getFetchErrors() {
+        return this.fetchErrors;
     }
 
     getOutboundsList() {

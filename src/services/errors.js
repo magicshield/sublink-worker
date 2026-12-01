@@ -26,3 +26,10 @@ export class InvalidConfigError extends ServiceError {
         this.name = 'InvalidConfigError';
     }
 }
+
+export class UpstreamFetchError extends ServiceError {
+    constructor(message = 'Failed to fetch upstream subscription', status = 502) {
+        super(message, status);
+        this.name = 'UpstreamFetchError';
+    }
+}

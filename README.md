@@ -67,6 +67,16 @@ Sing-Box • Clash • Xray/V2Ray • Surge
 - Multi-language support (Chinese, English, Persian, Russian)
 - Web interface with predefined rule sets and customizable policy groups
 
+### Subscription Cache
+Upstream subscription responses are cached in KV so repeated client refreshes do not hit the provider again — this matters because providers rate-limit and may ban aggressively polling clients.
+
+- Default TTL is one day; a stale copy is served if the upstream fails
+- URL parameters: `cache=false` bypasses the cache, `cache_ttl=<seconds>` overrides the TTL (clamped to 60s … 30 days)
+- Environment variables: `SUBSCRIPTION_CACHE_ENABLED` (default `true`), `SUBSCRIPTION_CACHE_TTL_SECONDS` (default `86400`), `SUBSCRIPTION_CACHE_ALLOW_OVERRIDE` (default `true`, set `false` to ignore URL-level overrides)
+- Responses carry `X-Cache: HIT|MISS|STALE|MIX|BYPASS` and `X-Cache-Age` for troubleshooting
+
+Note: when a source subscription already matches the client format, it is normally emitted as a remote provider (`proxy-providers`) that the client polls directly. With caching enabled those provider URLs are rewritten to this worker's own `/provider/<token>` endpoint, so client polls are answered from the same cache instead of the upstream. Disable caching (`cache=false` or `SUBSCRIPTION_CACHE_ENABLED=false`) to get the plain upstream URLs back.
+
 ## 🤝 Contributing
 
 Issues and Pull Requests are welcome to improve this project.

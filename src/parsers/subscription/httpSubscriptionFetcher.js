@@ -1,5 +1,6 @@
 import { decodeBase64 } from '../../utils.js';
 import { parseSubscriptionContent } from './subscriptionContentParser.js';
+import { UpstreamFetchError } from '../../services/errors.js';
 
 const SUBSCRIPTION_URI_PATTERN = /^(ss|vmess|vless|hysteria|hysteria2|hy2|trojan|tuic|anytls|http|https):\/\//i;
 
@@ -117,62 +118,54 @@ function detectFormat(content) {
 }
 
 /**
+ * Fetch and decode an upstream subscription. Throws on any failure so callers
+ * (and the cache layer) can tell a rate-limited upstream from an empty payload.
+ * @param {string} url - The subscription URL to fetch
+ * @param {string} userAgent - Optional User-Agent header
+ * @returns {Promise<{content: string, format: 'clash'|'singbox'|'surge'|'unknown', url: string, subscriptionUserinfo?: string}>}
+ */
+async function fetchUpstream(url, userAgent) {
+    const headers = new Headers();
+    if (userAgent) {
+        headers.set('User-Agent', userAgent);
+    }
+    const response = await fetch(url, {
+        method: 'GET',
+        headers
+    });
+    if (!response.ok) {
+        throw new UpstreamFetchError(`Upstream responded with ${response.status}`);
+    }
+    const text = await response.text();
+    const content = decodeContent(text);
+    const format = detectFormat(content);
+    const subscriptionUserinfo = response.headers.get('subscription-userinfo') || undefined;
+
+    return { content, format, url, subscriptionUserinfo };
+}
+
+/**
  * Fetch subscription content from a URL and parse it
  * @param {string} url - The subscription URL to fetch
  * @param {string} userAgent - Optional User-Agent header
+ * @param {import('../services/subscriptionCacheService.js').SubscriptionCacheService | null} cache
  * @returns {Promise<object|string[]|null>} - Parsed subscription content
  */
-export async function fetchSubscription(url, userAgent) {
-    try {
-        const headers = new Headers();
-        if (userAgent) {
-            headers.set('User-Agent', userAgent);
-        }
-        const response = await fetch(url, {
-            method: 'GET',
-            headers: headers
-        });
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const text = await response.text();
-        const decodedText = decodeContent(text);
-
-        return parseSubscriptionContent(decodedText);
-    } catch (error) {
-        console.error('Error fetching or parsing HTTP(S) content:', error);
-        return null;
-    }
+export async function fetchSubscription(url, userAgent, cache = null) {
+    const result = await fetchSubscriptionWithFormat(url, userAgent, cache);
+    return parseSubscriptionContent(result.content);
 }
 
 /**
  * Fetch subscription content and detect its format without parsing
  * @param {string} url - The subscription URL to fetch
  * @param {string} userAgent - Optional User-Agent header
- * @returns {Promise<{content: string, format: 'clash'|'singbox'|'surge'|'unknown', url: string, subscriptionUserinfo?: string}|null>}
+ * @param {import('../services/subscriptionCacheService.js').SubscriptionCacheService | null} cache
+ * @returns {Promise<{content: string, format: 'clash'|'singbox'|'surge'|'unknown', url: string, subscriptionUserinfo?: string, cacheAgeSeconds?: number}>}
  */
-export async function fetchSubscriptionWithFormat(url, userAgent) {
-    try {
-        const headers = new Headers();
-        if (userAgent) {
-            headers.set('User-Agent', userAgent);
-        }
-        const response = await fetch(url, {
-            method: 'GET',
-            headers: headers
-        });
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const text = await response.text();
-        const content = decodeContent(text);
-        const format = detectFormat(content);
-
-        const subscriptionUserinfo = response.headers.get('subscription-userinfo') || undefined;
-
-        return { content, format, url, subscriptionUserinfo };
-    } catch (error) {
-        console.error('Error fetching subscription:', error);
-        return null;
+export async function fetchSubscriptionWithFormat(url, userAgent, cache = null) {
+    if (!cache) {
+        return fetchUpstream(url, userAgent);
     }
+    return cache.resolve(url, userAgent, () => fetchUpstream(url, userAgent));
 }

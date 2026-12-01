@@ -36,11 +36,13 @@ Sublink Worker 是多平台代理订阅转换器：将各类协议（ShadowSocks
 
 统一接口：`get(key)`、`put(key, value, options)`、`delete(key)`。实现：`CloudflareKVAdapter`、`RedisKVAdapter`（ioredis）、`UpstashKVAdapter`（REST）、`MemoryKVAdapter`。
 
-- 服务层：`ShortLinkService`（短链）、`ConfigStorageService`（base config 存储，默认 30 天 TTL）
+- 服务层：`ShortLinkService`（短链）、`ConfigStorageService`（base config 存储，默认 30 天 TTL）、`SubscriptionCacheService`（上游订阅响应缓存，默认 1 天 TTL，见下）
 - Node/Vercel 优先级：Redis > Upstash/Vercel KV > 内存兜底；`DISABLE_MEMORY_KV=true` 关闭兜底
 - Cloudflare 用 `wrangler.toml` 的 `SUBLINK_KV` 与 `ASSETS` binding；`SUBLINK_KV` 故意不写 `id`：wrangler 部署时沿用 Worker 上已有的同名绑定，没有则自动创建 `sublink-worker-sublink-kv`
 
-环境变量：`REDIS_URL` / `REDIS_HOST`+`REDIS_PORT` / `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_TLS` / `REDIS_KEY_PREFIX`、`KV_REST_API_URL`+`KV_REST_API_TOKEN`、`CONFIG_TTL_SECONDS`、`SHORT_LINK_TTL_SECONDS`、`STATIC_DIR`、`PORT`。
+环境变量：`REDIS_URL` / `REDIS_HOST`+`REDIS_PORT` / `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_TLS` / `REDIS_KEY_PREFIX`、`KV_REST_API_URL`+`KV_REST_API_TOKEN`、`CONFIG_TTL_SECONDS`、`SHORT_LINK_TTL_SECONDS`、`SUBSCRIPTION_CACHE_ENABLED`、`SUBSCRIPTION_CACHE_TTL_SECONDS`、`SUBSCRIPTION_CACHE_ALLOW_OVERRIDE`、`STATIC_DIR`、`PORT`。
+
+**订阅缓存**：`SubscriptionCacheService` 缓存上游原始响应（content/format/userinfo），key 是 `subcache:v1:{sha256(url+ua)}`（URL 含 token，禁止明文入 key），value 不存 URL。命中后仍走本地 parse+build，所以改规则不会拿到旧配置。上游失败时回落到过期副本（KV TTL 存 2 倍）。请求级覆盖：`cache=false`、`cache_ttl=<秒>`（clamp 到 60s–30d），`SUBSCRIPTION_CACHE_ALLOW_OVERRIDE=false` 可禁用覆盖。三个抓取点都接：`/singbox` `/clash` `/surge`（经 builder）与 `/xray`。响应头 `X-Cache` / `X-Cache-Age`。provider 模式（目前仅 Clash 的 `proxy-providers`）在缓存开启时不写上游 URL，而写 `{origin}/provider/<token>`：token 是 `base64url(JSON{url,ua,ttl,format})`（`providerProxyToken.js`，不签名，因为拿到配置的人本来就能看到上游 URL），`/provider/:token` 用 token 里的 ua/ttl 走同一个缓存，返回按 format 定的 Content-Type。缓存关闭或没有 KV 时回落到原始上游 URL；provider 名称始终按上游 URL 哈希，所以开关缓存不会让分组名漂移。`/provider` 只返回 text/*（yaml/json/plain），不输出 HTML，不能当通用网页代理；它能抓任意 URL 这点与既有 `/clash?config=<url>` 等价，不是新增面。
 
 ## 协议解析与配置构建
 
