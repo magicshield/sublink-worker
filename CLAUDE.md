@@ -59,6 +59,8 @@ Sublink Worker 是多平台代理订阅转换器：将各类协议（ShadowSocks
 
 **Config Override**：订阅含完整配置时，`applyConfigOverrides()` 合并非代理字段到 base config；blacklist（proxies、rules、rule-providers）永远不被覆盖；Clash `proxy-groups` 可被订阅覆盖以保留用户分组结构。
 
+**Provider 模式**：上游格式与目标客户端一致（目前仅 Clash YAML）时，缓存关闭则作为远程 `proxy-providers` 输出（客户端自轮询上游）；缓存开启则关闭 provider 模式，本地解析后把节点内联，且内联分支跳过 `applyConfigOverrides()`，只取 proxies。
+
 国家分组逻辑在 `src/utils.js#groupProxiesByCountry`。
 
 ## 测试

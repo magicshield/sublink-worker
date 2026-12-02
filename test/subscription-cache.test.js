@@ -10,8 +10,7 @@ import {
     MIN_CACHE_TTL_SECONDS
 } from '../src/services/subscriptionCacheService.js';
 import yaml from 'js-yaml';
-import { encodeBase64, decodeBase64, createStableProviderName } from '../src/utils.js';
-import { encodeProviderToken, decodeProviderToken } from '../src/services/providerProxyToken.js';
+import { encodeBase64, decodeBase64 } from '../src/utils.js';
 
 const VMESS_LINK = 'vmess://ew0KICAidiI6ICIyIiwNCiAgInBzIjogInRlc3QiLA0KICAiYWRkIjogIjEuMS4xLjEiLA0KICAicG9ydCI6ICI0NDMiLA0KICAiaWQiOiAiYWRkNjY2NjYtODg4OC04ODg4LTg4ODgtODg4ODg4ODg4ODg4IiwNCiAgImFpZCI6ICIwIiwNCiAgInNjeSI6ICJhdXRvIiwNCiAgIm5ldCI6ICJ3cyIsDQogICJ0eXBlIjogIm5vbmUiLA0KICAiaG9zdCI6ICIiLA0KICAicGF0aCI6ICIvIiwNCiAgInRscyI6ICJ0bHMNCn0';
 const SECOND_LINK = 'ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@5.6.7.8:8388#Second';
@@ -141,7 +140,7 @@ describe('subscription cache', () => {
         expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps a working provider subscription when another source fails', async () => {
+    it('keeps a working subscription when another source fails', async () => {
         const clashYaml = [
             'proxies:',
             '  - name: test',
@@ -163,6 +162,33 @@ describe('subscription cache', () => {
         const app = createTestApp();
         const config = `${UPSTREAM_URL}\nhttps://broken.example/sub`;
         const response = await app.request(`http://localhost/clash?config=${encodeURIComponent(config)}`);
+
+        const text = await response.text();
+        expect(response.status).toBe(200);
+        expect(yaml.load(text).proxies.map(proxy => proxy.name)).toContain('test');
+    });
+
+    it('keeps a working provider when another source fails and caching is off', async () => {
+        const clashYaml = [
+            'proxies:',
+            '  - name: test',
+            '    type: vmess',
+            '    server: 1.1.1.1',
+            '    port: 443',
+            '    uuid: add66666-8888-8888-8888-888888888888',
+            '    cipher: auto',
+            '    alterId: 0'
+        ].join('\n');
+        vi.stubGlobal('fetch', vi.fn(async (url) => {
+            if (String(url).includes('broken')) {
+                return { ok: false, status: 429, headers: new Headers(), text: async () => 'rate limited' };
+            }
+            return { ok: true, status: 200, headers: new Headers(), text: async () => clashYaml };
+        }));
+
+        const app = createTestApp();
+        const config = `${UPSTREAM_URL}\nhttps://broken.example/sub`;
+        const response = await app.request(`http://localhost/clash?config=${encodeURIComponent(config)}&cache=false`);
 
         expect(response.status).toBe(200);
         expect(await response.text()).toContain('proxy-providers');
@@ -321,122 +347,74 @@ const CLASH_YAML = [
     '    alterId: 0'
 ].join('\n');
 
-const providerFrom = (configText) => {
-    const parsed = yaml.load(configText);
-    const providers = Object.entries(parsed['proxy-providers'] || {});
-    expect(providers).toHaveLength(1);
-    const [name, provider] = providers[0];
-    return { name, url: provider.url };
-};
+const proxyNames = (configText) => (yaml.load(configText).proxies || []).map(proxy => proxy.name);
 
-describe('provider proxying', () => {
-    it('points proxy-providers at the worker instead of the upstream', async () => {
-        mockUpstream({ body: CLASH_YAML });
-        const app = createTestApp();
-
-        const text = await (await app.request(appUrl('/clash'))).text();
-        const { url } = providerFrom(text);
-
-        expect(url).toBe(`http://localhost/provider/${
-            encodeProviderToken({ url: UPSTREAM_URL, userAgent: 'curl/7.74.0', ttlSeconds: DEFAULT_CACHE_TTL_SECONDS, format: 'clash' })
-        }`);
-        expect(text).not.toContain('upstream.example');
-        expect(text).not.toContain('super-secret-token');
-    });
-
-    it('serves the provider from cache, so client polls never reach the upstream', async () => {
+describe('provider mode and the cache', () => {
+    it('inlines a proxy-format subscription instead of emitting a provider', async () => {
         const fetchMock = mockUpstream({ body: CLASH_YAML });
         const app = createTestApp();
 
-        const configText = await (await app.request(appUrl('/clash'))).text();
-        const { url } = providerFrom(configText);
+        const first = await app.request(appUrl('/clash'));
+        const firstText = await first.text();
+        const parsed = yaml.load(firstText);
 
-        const first = await app.request(url);
-        expect(first.status).toBe(200);
-        expect(first.headers.get('Content-Type')).toContain('yaml');
-        expect(first.headers.get('X-Cache')).toBe('HIT');
-        expect(await first.text()).toBe(CLASH_YAML);
+        expect(parsed['proxy-providers']).toBeUndefined();
+        expect(proxyNames(firstText)).toEqual(['hk-01', 'jp-01']);
+        expect(firstText).not.toContain('upstream.example');
+        expect(first.headers.get('X-Cache')).toBe('MISS');
 
-        const second = await app.request(url);
+        const second = await app.request(appUrl('/clash'));
         expect(second.headers.get('X-Cache')).toBe('HIT');
-        await second.text();
-
+        expect(proxyNames(await second.text())).toEqual(['hk-01', 'jp-01']);
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
-    it('refetches through the provider route once its cache entry expires upstream', async () => {
-        const fetchMock = mockUpstream({ body: CLASH_YAML });
-        const kv = new MemoryKVAdapter();
-        const app = createTestApp({ kv });
+    it('does not let an inlined provider rewrite our own ports or dns', async () => {
+        mockUpstream({
+            body: ['mixed-port: 4567', 'allow-lan: true', 'dns:', '  enable: true', CLASH_YAML].join('\n')
+        });
+        const app = createTestApp();
 
-        const { url } = providerFrom(await (await app.request(appUrl('/clash'))).text());
-        await makeEntryStale(kv);
+        const parsed = yaml.load(await (await app.request(appUrl('/clash'))).text());
 
-        const refreshed = await app.request(url);
-        expect(refreshed.headers.get('X-Cache')).toBe('MISS');
-        expect(await refreshed.text()).toBe(CLASH_YAML);
-        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect((parsed.proxies || []).map(proxy => proxy.name)).toEqual(['hk-01', 'jp-01']);
+        expect(parsed['mixed-port']).not.toBe(4567);
+        expect(parsed['allow-lan']).not.toBe(true);
     });
 
-    it('keeps provider names stable whether or not proxying is on', async () => {
+    it('still emits proxy-providers when caching is disabled', async () => {
         mockUpstream({ body: CLASH_YAML });
         const app = createTestApp();
 
-        const withCache = providerFrom(await (await app.request(appUrl('/clash'))).text());
-        const withoutCache = providerFrom(await (await app.request(appUrl('/clash', { cache: 'false' }))).text());
+        const parsed = yaml.load(await (await app.request(appUrl('/clash', { cache: 'false' }))).text());
+        const providers = Object.values(parsed['proxy-providers'] || {});
 
-        expect(withCache.name).toBe(withoutCache.name);
-        expect(withCache.name).toBe(createStableProviderName(UPSTREAM_URL));
-        expect(withoutCache.url).toBe(UPSTREAM_URL);
+        expect(providers).toHaveLength(1);
+        expect(providers[0].url).toBe(UPSTREAM_URL);
+        expect(parsed.proxies || []).toHaveLength(0);
     });
 
-    it('falls back to the upstream URL when caching is off', async () => {
-        mockUpstream({ body: CLASH_YAML });
-        const app = createTestApp();
-
-        const { url } = providerFrom(await (await app.request(appUrl('/clash', { cache: 'false' }))).text());
-
-        expect(url).toBe(UPSTREAM_URL);
-    });
-
-    it('falls back to the upstream URL without a KV binding', async () => {
+    it('falls back to provider mode without a KV binding', async () => {
         mockUpstream({ body: CLASH_YAML });
         const app = createTestApp({ kv: null });
 
-        const { url } = providerFrom(await (await app.request(appUrl('/clash'))).text());
+        const parsed = yaml.load(await (await app.request(appUrl('/clash'))).text());
 
-        expect(url).toBe(UPSTREAM_URL);
+        expect(Object.values(parsed['proxy-providers'])[0].url).toBe(UPSTREAM_URL);
     });
 
-    it('rejects malformed tokens', async () => {
-        const app = createTestApp();
+    it('also inlines provider-format content served from cache on later requests', async () => {
+        mockUpstream({ body: CLASH_YAML });
+        const kv = new MemoryKVAdapter();
+        const app = createTestApp({ kv });
 
-        const response = await app.request('http://localhost/provider/not-a-real-token');
-        expect(response.status).toBe(400);
-    });
+        await (await app.request(appUrl('/clash'))).text();
+        await makeEntryStale(kv);
 
-    it('reports upstream failures on the provider route', async () => {
-        mockUpstream({ status: 429, userinfo: null });
-        const app = createTestApp();
-        const token = encodeProviderToken({ url: UPSTREAM_URL, userAgent: 'curl/7.74.0', ttlSeconds: 3600, format: 'clash' });
+        const refreshed = await app.request(appUrl('/clash'));
+        const parsed = yaml.load(await refreshed.text());
 
-        const response = await app.request(`http://localhost/provider/${token}`);
-        expect(response.status).toBe(502);
-    });
-
-    it('round-trips tokens with characters that need escaping', () => {
-        const url = 'https://upstream.example/sub?token=a+b/c=&name=测试&x=1';
-        const token = encodeProviderToken({ url, userAgent: 'Clash/测试 1.0', ttlSeconds: 7200, format: 'clash' });
-
-        expect(token).toMatch(/^[A-Za-z0-9_-]+$/);
-        expect(decodeProviderToken(token)).toEqual({
-            url,
-            userAgent: 'Clash/测试 1.0',
-            ttlSeconds: 7200,
-            format: 'clash'
-        });
-        expect(decodeProviderToken('')).toBeNull();
-        expect(decodeProviderToken('***')).toBeNull();
-        expect(encodeProviderToken({ url: 'ftp://nope.example' })).toBeNull();
+        expect(parsed['proxy-providers']).toBeUndefined();
+        expect((parsed.proxies || []).map(proxy => proxy.name)).toEqual(['hk-01', 'jp-01']);
     });
 });

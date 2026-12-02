@@ -1,7 +1,6 @@
 import { ProxyParser } from '../parsers/index.js';
 import { createStableProviderName, deepCopy, tryDecodeSubscriptionLines, decodeBase64 } from '../utils.js';
 import { createTranslator } from '../i18n/index.js';
-import { encodeProviderToken } from '../services/providerProxyToken.js';
 import { generateRules, getOutbounds, PREDEFINED_RULE_SETS } from '../config/index.js';
 
 export class BaseConfigBuilder {
@@ -15,15 +14,11 @@ export class BaseConfigBuilder {
         this.appliedOverrideKeys = new Set();
         this.groupByCountry = groupByCountry;
         this.includeAutoSelect = includeAutoSelect;
-        this.providerUrls = [];  // upstream URLs, also the source of provider names
-        this.providerFetchUrls = new Map();  // upstream URL -> URL the client actually fetches
+        this.providerUrls = [];  // URLs to use as providers (auto-sync)
         this.providerNodeNames = [];  // node names from provider subscriptions, for country enumeration only
         this.autoProviderDescriptors = undefined;
         this.subscriptionUserinfo = undefined;
         this.subscriptionCache = options?.subscriptionCache ?? null;
-        // Set when the deployment wants provider subscriptions proxied through
-        // this worker ({ origin, ttlSeconds }) instead of fetched by the client.
-        this.providerProxy = options?.providerProxy ?? null;
         this.fetchErrors = [];
     }
 
@@ -107,15 +102,13 @@ export class BaseConfigBuilder {
                                 this.subscriptionUserinfo = subscriptionUserinfo;
                             }
 
-                            // If format is compatible with target client, use as provider
-                            if (this.isCompatibleProviderFormat(format)) {
+                            // A remote provider is handed to the client as a URL,
+                            // so the client polls the upstream directly and every
+                            // cache in front of it is bypassed. With caching on we
+                            // inline the nodes instead, exactly like other sources.
+                            const providerCompatible = this.isCompatibleProviderFormat(format);
+                            if (providerCompatible && this.isProviderModeEnabled()) {
                                 this.providerUrls.push(originalUrl);
-                                // Route the client through our own fetcher so provider
-                                // polling also lands in the cache instead of the upstream.
-                                const proxiedUrl = this.buildProxiedProviderUrl(originalUrl, format);
-                                if (proxiedUrl) {
-                                    this.providerFetchUrls.set(originalUrl.trim(), proxiedUrl);
-                                }
                                 // Content is already fetched; keep node names so country
                                 // groups can be built over provider members later.
                                 await this.collectProviderNodeNames(content);
@@ -125,7 +118,11 @@ export class BaseConfigBuilder {
                             // Otherwise parse the content as usual
                             const result = parseSubscriptionContent(content);
                             if (result && typeof result === 'object' && (result.type === 'yamlConfig' || result.type === 'singboxConfig' || result.type === 'surgeConfig')) {
-                                if (result.config) {
+                                // Inlining a would-be provider keeps only its nodes:
+                                // provider mode never imported the upstream's own
+                                // ports/dns/rules, and importing them here would
+                                // silently rewrite this config.
+                                if (result.config && !providerCompatible) {
                                     this.applyConfigOverrides(result.config);
                                 }
                                 if (Array.isArray(result.proxies)) {
@@ -214,24 +211,11 @@ export class BaseConfigBuilder {
     }
 
     /**
-     * Build the URL the client should fetch for a provider subscription.
-     * Returns null to keep the upstream URL when proxying is off or impossible.
+     * Remote providers are only emitted when the cache is off: their URLs are
+     * fetched by the client, so a cached request would never cover them.
      */
-    buildProxiedProviderUrl(upstreamUrl, format) {
-        if (!this.providerProxy?.origin) {
-            return null;
-        }
-        const token = encodeProviderToken({
-            url: upstreamUrl,
-            userAgent: this.userAgent,
-            ttlSeconds: this.providerProxy.ttlSeconds,
-            format
-        });
-        if (!token) {
-            console.warn('Provider proxying skipped: upstream URL cannot be tokenized');
-            return null;
-        }
-        return `${this.providerProxy.origin.replace(/\/+$/, '')}/provider/${token}`;
+    isProviderModeEnabled() {
+        return !this.subscriptionCache?.enabled;
     }
 
     /**
@@ -283,11 +267,7 @@ export class BaseConfigBuilder {
 
             usedNames.add(name);
             providerNamesByUrl.set(normalizedUrl, name);
-            descriptors.push({
-                name,
-                url: this.providerFetchUrls.get(normalizedUrl) || normalizedUrl,
-                sourceUrl: normalizedUrl
-            });
+            descriptors.push({ name, url: normalizedUrl });
         }
 
         this.autoProviderDescriptors = descriptors;

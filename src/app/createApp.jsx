@@ -15,7 +15,6 @@ import { APP_NAME, APP_SUBTITLE } from '../constants.js';
 import { ShortLinkService } from '../services/shortLinkService.js';
 import { ConfigStorageService } from '../services/configStorageService.js';
 import { SubscriptionCacheService, resolveSubscriptionCacheOptions } from '../services/subscriptionCacheService.js';
-import { decodeProviderToken, getProviderContentType } from '../services/providerProxyToken.js';
 import { fetchSubscriptionWithFormat } from '../parsers/subscription/httpSubscriptionFetcher.js';
 import { ServiceError, MissingDependencyError } from '../services/errors.js';
 import { normalizeRuntime } from '../runtime/runtimeConfig.js';
@@ -44,15 +43,7 @@ export function createApp(bindings = {}) {
         return services.subscriptionCache.withOptions(options);
     };
 
-    // Provider subscriptions normally point at the upstream URL, so the client
-    // polls the provider directly and our cache never sees those requests.
-    // When caching is on we hand out our own /provider/<token> URL instead.
-    const createBuilderOptions = (c, subscriptionCache) => ({
-        subscriptionCache,
-        providerProxy: subscriptionCache?.enabled
-            ? { origin: new URL(c.req.url).origin, ttlSeconds: subscriptionCache.ttlSeconds }
-            : null
-    });
+
 
     const app = new Hono();
 
@@ -140,7 +131,7 @@ export function createApp(bindings = {}) {
                 externalUiDownloadUrl,
                 singboxConfigVersion,
                 includeAutoSelect,
-                createBuilderOptions(c, subscriptionCache)
+                { subscriptionCache }
             );
             await builder.build();
             const userinfo = builder.getSubscriptionUserinfo();
@@ -190,7 +181,7 @@ export function createApp(bindings = {}) {
                 externalController,
                 externalUiDownloadUrl,
                 includeAutoSelect,
-                createBuilderOptions(c, subscriptionCache)
+                { subscriptionCache }
             );
             await builder.build();
             const userinfo = builder.getSubscriptionUserinfo();
@@ -235,7 +226,7 @@ export function createApp(bindings = {}) {
                 ua,
                 groupByCountry,
                 includeAutoSelect,
-                createBuilderOptions(c, subscriptionCache)
+                { subscriptionCache }
             );
             builder.setSubscriptionUrl(c.req.url);
             await builder.build();
@@ -245,37 +236,6 @@ export function createApp(bindings = {}) {
                 c.header('subscription-userinfo', userinfo);
             }
             return c.text(builder.formatConfig(), 200, buildCacheHeaders(subscriptionCache));
-        } catch (error) {
-            return handleError(c, error, runtime.logger);
-        }
-    });
-
-    /**
-     * Serve a provider subscription fetched through the cache.
-     * Clash refreshes `proxy-providers` on its own schedule; pointing those at
-     * this route keeps upstream requests inside our cache instead of the client.
-     */
-    app.get('/provider/:token', async (c) => {
-        try {
-            const payload = decodeProviderToken(c.req.param('token'));
-            if (!payload) {
-                return c.text('Invalid provider token', 400);
-            }
-
-            const subscriptionCache = createRequestCache(c, { cacheTtl: payload.ttlSeconds });
-            const result = await fetchSubscriptionWithFormat(payload.url, payload.userAgent, subscriptionCache);
-            if (!result || typeof result.content !== 'string') {
-                return c.text('Failed to load provider subscription', 502);
-            }
-
-            const headers = {
-                'Content-Type': getProviderContentType(payload.format),
-                ...buildCacheHeaders(subscriptionCache)
-            };
-            if (result.subscriptionUserinfo) {
-                headers['subscription-userinfo'] = result.subscriptionUserinfo;
-            }
-            return c.text(result.content, 200, headers);
         } catch (error) {
             return handleError(c, error, runtime.logger);
         }

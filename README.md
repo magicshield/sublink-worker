@@ -75,7 +75,7 @@ Upstream subscription responses are cached in KV so repeated client refreshes do
 - Environment variables: `SUBSCRIPTION_CACHE_ENABLED` (default `true`), `SUBSCRIPTION_CACHE_TTL_SECONDS` (default `86400`), `SUBSCRIPTION_CACHE_ALLOW_OVERRIDE` (default `true`, set `false` to ignore URL-level overrides)
 - Responses carry `X-Cache: HIT|MISS|STALE|MIX|BYPASS` and `X-Cache-Age` for troubleshooting
 
-Note: when a source subscription already matches the client format, it is normally emitted as a remote provider (`proxy-providers`) that the client polls directly. With caching enabled those provider URLs are rewritten to this worker's own `/provider/<token>` endpoint, so client polls are answered from the same cache instead of the upstream. Disable caching (`cache=false` or `SUBSCRIPTION_CACHE_ENABLED=false`) to get the plain upstream URLs back.
+Note: when a source subscription already matches the client format, it is normally emitted as a remote provider (`proxy-providers`) that the client polls directly — those polls never reach this worker, so the cache cannot help. With caching enabled the nodes are inlined into the generated config instead, exactly like every other source, and `proxy-providers` is not emitted at all. Turn the cache off (`cache=false` or `SUBSCRIPTION_CACHE_ENABLED=false`) if you want the remote-provider behaviour back.
 
 ## 🤝 Contributing
 
